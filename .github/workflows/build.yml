@@ -1,0 +1,35 @@
+name: Build MadeInHeavenClock
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+      - name: Separar arquivo
+        run: |
+          SRC=$(grep -rl --exclude-dir=.git --exclude-dir=.github '^package me.madeinheaven.clock' . | head -n 1 || true)
+          if [ -z "$SRC" ]; then echo "Codigo nao encontrado"; exit 1; fi
+          P=/tmp/p
+          J=$P/src/main/java/me/madeinheaven/clock
+          R=$P/src/main/resources
+          mkdir -p $J $R
+          tr -d '\r' < "$SRC" | awk -v p=$P -v r=$R -v j=$J '
+            /^rootProject\.name/ {f=p"/settings.gradle"}
+            /^plugins[ \t]*\{/ {f=p"/build.gradle"}
+            /^name: MadeInHeavenClock/ {f=r"/plugin.yml"}
+            /^interval-ticks:/ {f=r"/config.yml"}
+            /^package / {f=j"/MadeInHeavenClock.java"}
+            f {print > f}'
+          sed -i 's/26\.3-R0\.1-SNAPSHOT/26.3.build.+/' $P/build.gradle
+      - run: gradle -p /tmp/p clean build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MadeInHeavenClock
+          path: /tmp/p/build/libs/*.jar
