@@ -1,0 +1,817 @@
+rootProject.name = 'MadeInHeavenClock'
+
+plugins {
+    id 'java'
+}
+
+group = 'me.madeinheaven'
+version = '1.0.0'
+
+repositories {
+    mavenCentral()
+
+    maven {
+        url = 'https://repo.papermc.io/repository/maven-public/'
+    }
+}
+
+dependencies {
+    compileOnly 'io.papermc.paper:paper-api:26.3-R0.1-SNAPSHOT'
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 25
+}
+
+name: MadeInHeavenClock
+version: 1.0.0
+main: me.madeinheaven.clock.MadeInHeavenClock
+api-version: '26.3'
+author: Carlos
+
+commands:
+  made_in_heaven_clock:
+    description: Entrega o Made in Heaven Clock.
+    usage: /made_in_heaven_clock <player> <quantidade>
+    permission: madeinheaven.admin
+
+permissions:
+  madeinheaven.admin:
+    description: Permite entregar o Made in Heaven Clock.
+    default: op
+
+# Intervalo entre cada execução da sequência.
+interval-ticks: 4
+
+# Valores adicionados ao horário do mundo.
+sequence:
+  - 50
+  - 100
+  - 150
+  - 250
+  - 500
+  - 1000
+
+# Mensagens
+messages:
+  activated: "&6&lMADE IN HEAVEN! &eA aceleração temporal foi ativada."
+  deactivated: "&cA aceleração temporal foi desativada."
+  item-received: "&aVocê recebeu o Made in Heaven Clock!"
+  item-delivered: "&aVocê entregou &e%amount%x &aMade in Heaven Clock para &e%player%&a."
+  player-not-found: "&cJogador não encontrado ou offline."
+  invalid-amount: "&cQuantidade inválida."
+  usage: "&cUso: /made_in_heaven_clock <player> <quantidade>"
+  cooldown: ""
+
+
+package me.madeinheaven.clock;
+
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+
+import org.bukkit.Bukkit;
+import org.bukkit.ChatColor;
+import org.bukkit.Material;
+import org.bukkit.World;
+import org.bukkit.NamespacedKey;
+
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
+import org.bukkit.command.CommandExecutor;
+
+import org.bukkit.entity.Player;
+
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+
+import org.bukkit.event.block.Action;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerChangedWorldEvent;
+import org.bukkit.event.player.PlayerItemHeldEvent;
+import org.bukkit.event.player.PlayerSwapHandItemsEvent;
+import org.bukkit.event.player.PlayerDropItemEvent;
+
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.ItemMeta;
+
+import org.bukkit.persistence.PersistentDataType;
+
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scheduler.BukkitTask;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+public final class MadeInHeavenClock extends JavaPlugin
+        implements Listener, CommandExecutor, TabCompleter {
+
+    private NamespacedKey clockKey;
+
+    /*
+     * Uma sessão por mundo.
+     * Isso impede que dois jogadores acelerem
+     * o mesmo mundo com sequências duplicadas.
+     */
+
+    private final Map<UUID, WorldSession> worldSessions =
+            new HashMap<>();
+
+    /*
+     * Jogador -> mundo em que ativou o relógio.
+     */
+
+    private final Map<UUID, UUID> activePlayers =
+            new HashMap<>();
+
+    private List<Integer> sequence;
+
+    private int intervalTicks;
+
+    // ==================================================
+    // SESSÃO DE ACELERAÇÃO DE UM MUNDO
+    // ==================================================
+
+    private static final class WorldSession {
+
+        private final World world;
+
+        private final Set<UUID> players = new HashSet<>();
+
+        private BukkitTask task;
+
+        private int sequenceIndex = 0;
+
+        private WorldSession(World world) {
+            this.world = world;
+        }
+    }
+
+    // ==================================================
+    // INICIALIZAÇÃO
+    // ==================================================
+
+    @Override
+    public void onEnable() {
+
+        saveDefaultConfig();
+
+        clockKey = new NamespacedKey(
+                this,
+                "made_in_heaven_clock"
+        );
+
+        loadSettings();
+
+        Bukkit.getPluginManager().registerEvents(
+                this,
+                this
+        );
+
+        var command = getCommand("made_in_heaven_clock");
+
+        if (command == null) {
+            getLogger().severe(
+                    "Comando made_in_heaven_clock não encontrado no plugin.yml!"
+            );
+
+            Bukkit.getPluginManager().disablePlugin(this);
+            return;
+        }
+
+        command.setExecutor(this);
+        command.setTabCompleter(this);
+
+        getLogger().info(
+                "Made in Heaven Clock ativado!"
+        );
+    }
+
+    // ==================================================
+    // CONFIGURAÇÃO
+    // ==================================================
+
+    private void loadSettings() {
+
+        intervalTicks = Math.max(
+                1,
+                getConfig().getInt("interval-ticks", 4)
+        );
+
+        sequence = new ArrayList<>(
+                getConfig().getIntegerList("sequence")
+        );
+
+        sequence.removeIf(value -> value <= 0);
+
+        if (sequence.isEmpty()) {
+
+            sequence = List.of(
+                    50,
+                    100,
+                    150,
+                    250,
+                    500,
+                    1000
+            );
+        }
+    }
+
+    private String message(String path) {
+
+        String value = getConfig().getString(
+                "messages." + path,
+                ""
+        );
+
+        return ChatColor.translateAlternateColorCodes(
+                '&',
+                value
+        );
+    }
+
+    // ==================================================
+    // CRIAÇÃO DO RELÓGIO
+    // ==================================================
+
+    private ItemStack createClock() {
+
+        ItemStack item = new ItemStack(
+                Material.CLOCK
+        );
+
+        ItemMeta meta = item.getItemMeta();
+
+        meta.displayName(
+                Component.text(
+                        "Made in Heaven Clock",
+                        NamedTextColor.GOLD
+                )
+        );
+
+        meta.lore(List.of(
+                Component.text(
+                        "Acelera visualmente o tempo.",
+                        NamedTextColor.GRAY
+                ),
+                Component.text(
+                        "Botão direito: ativar/desativar",
+                        NamedTextColor.YELLOW
+                ),
+                Component.text(
+                        "Made in Heaven",
+                        NamedTextColor.DARK_PURPLE
+                )
+        ));
+
+        meta.setUnbreakable(true);
+
+        meta.getPersistentDataContainer().set(
+                clockKey,
+                PersistentDataType.BYTE,
+                (byte) 1
+        );
+
+        item.setItemMeta(meta);
+
+        return item;
+    }
+
+    private boolean isMadeInHeavenClock(ItemStack item) {
+
+        if (item == null || item.getType() != Material.CLOCK) {
+            return false;
+        }
+
+        if (!item.hasItemMeta()) {
+            return false;
+        }
+
+        Byte value = item.getItemMeta()
+                .getPersistentDataContainer()
+                .get(
+                        clockKey,
+                        PersistentDataType.BYTE
+                );
+
+        return value != null && value == (byte) 1;
+    }
+
+    private boolean isHoldingClock(Player player) {
+
+        return isMadeInHeavenClock(
+                player.getInventory().getItemInMainHand()
+        ) || isMadeInHeavenClock(
+                player.getInventory().getItemInOffHand()
+        );
+    }
+
+    // ==================================================
+    // INTERAÇÃO COM O RELÓGIO
+    // ==================================================
+
+    @EventHandler
+    public void onClockInteract(PlayerInteractEvent event) {
+
+        Action action = event.getAction();
+
+        if (action != Action.RIGHT_CLICK_AIR
+                && action != Action.RIGHT_CLICK_BLOCK) {
+            return;
+        }
+
+        if (!isMadeInHeavenClock(event.getItem())) {
+            return;
+        }
+
+        event.setCancelled(true);
+
+        Player player = event.getPlayer();
+
+        UUID playerId = player.getUniqueId();
+
+        if (activePlayers.containsKey(playerId)) {
+
+            deactivatePlayer(playerId, true);
+
+        } else {
+
+            activatePlayer(player);
+        }
+    }
+
+    // ==================================================
+    // ATIVAÇÃO
+    // ==================================================
+
+    private void activatePlayer(Player player) {
+
+        UUID playerId = player.getUniqueId();
+
+        World world = player.getWorld();
+
+        UUID worldId = world.getUID();
+
+        WorldSession session = worldSessions.get(worldId);
+
+        /*
+         * Se não existir uma sessão para esse mundo,
+         * cria uma nova.
+         */
+
+        if (session == null) {
+
+            session = new WorldSession(world);
+
+            worldSessions.put(
+                    worldId,
+                    session
+            );
+        }
+
+        /*
+         * Registra o jogador na sessão existente.
+         */
+
+        session.players.add(playerId);
+
+        activePlayers.put(
+                playerId,
+                worldId
+        );
+
+        /*
+         * Só cria a tarefa se ainda não existir.
+         */
+
+        if (session.task == null || session.task.isCancelled()) {
+
+            WorldSession currentSession = session;
+
+            session.task = Bukkit.getScheduler().runTaskTimer(
+                    this,
+                    () -> executeSequence(currentSession),
+                    intervalTicks,
+                    intervalTicks
+            );
+        }
+
+        player.sendMessage(
+                message("activated")
+        );
+    }
+
+    // ==================================================
+    // DESATIVAÇÃO
+    // ==================================================
+
+    private void deactivatePlayer(
+            UUID playerId,
+            boolean notify
+    ) {
+
+        UUID worldId = activePlayers.remove(playerId);
+
+        if (worldId == null) {
+            return;
+        }
+
+        WorldSession session = worldSessions.get(worldId);
+
+        if (session == null) {
+            return;
+        }
+
+        session.players.remove(playerId);
+
+        if (notify) {
+
+            Player player = Bukkit.getPlayer(playerId);
+
+            if (player != null) {
+                player.sendMessage(
+                        message("deactivated")
+                );
+            }
+        }
+
+        /*
+         * Se nenhum jogador estiver ativo,
+         * cancela a tarefa do mundo.
+         */
+
+        if (session.players.isEmpty()) {
+
+            stopWorldSession(session);
+        }
+    }
+
+    // ==================================================
+    // EXECUÇÃO DA SEQUÊNCIA TEMPORAL
+    // ==================================================
+
+    private void executeSequence(WorldSession session) {
+
+        UUID worldId = session.world.getUID();
+
+        /*
+         * Verifica se a sessão ainda é válida.
+         */
+
+        if (worldSessions.get(worldId) != session) {
+
+            stopWorldSession(session);
+            return;
+        }
+
+        /*
+         * Verifica os jogadores ativos.
+         */
+
+        for (UUID playerId : new HashSet<>(session.players)) {
+
+            Player player = Bukkit.getPlayer(playerId);
+
+            /*
+             * Se o jogador saiu, mudou de mundo
+             * ou deixou de segurar o relógio,
+             * sua ativação é encerrada.
+             */
+
+            if (player == null) {
+
+                deactivatePlayer(playerId, false);
+                continue;
+            }
+
+            if (!player.getWorld().getUID().equals(worldId)) {
+
+                deactivatePlayer(playerId, true);
+                continue;
+            }
+
+            if (!isHoldingClock(player)) {
+
+                deactivatePlayer(playerId, true);
+            }
+        }
+
+        /*
+         * A sessão pode ter sido encerrada
+         * durante a verificação.
+         */
+
+        if (worldSessions.get(worldId) != session
+                || session.players.isEmpty()) {
+
+            stopWorldSession(session);
+            return;
+        }
+
+        /*
+         * Obtém o próximo valor da sequência.
+         */
+
+        int timeAdd = sequence.get(
+                session.sequenceIndex
+        );
+
+        /*
+         * Equivalente ao comando:
+         *
+         * time add <valor>
+         *
+         * Modifica somente o horário do mundo.
+         */
+
+        long currentTime = session.world.getTime();
+
+        session.world.setTime(
+                currentTime + timeAdd
+        );
+
+        /*
+         * Avança para o próximo valor.
+         * Depois do último, reinicia.
+         */
+
+        session.sequenceIndex++;
+
+        if (session.sequenceIndex >= sequence.size()) {
+
+            session.sequenceIndex = 0;
+        }
+    }
+
+    // ==================================================
+    // ENCERRAMENTO DA SESSÃO
+    // ==================================================
+
+    private void stopWorldSession(WorldSession session) {
+
+        if (session.task != null) {
+
+            session.task.cancel();
+
+            session.task = null;
+        }
+
+        session.players.clear();
+
+        worldSessions.remove(
+                session.world.getUID(),
+                session
+        );
+    }
+
+    // ==================================================
+    // EVENTOS DE JOGADOR
+    // ==================================================
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+
+        deactivatePlayer(
+                event.getPlayer().getUniqueId(),
+                false
+        );
+    }
+
+    @EventHandler
+    public void onPlayerChangedWorld(
+            PlayerChangedWorldEvent event
+    ) {
+
+        deactivatePlayer(
+                event.getPlayer().getUniqueId(),
+                true
+        );
+    }
+
+    @EventHandler
+    public void onPlayerItemHeld(PlayerItemHeldEvent event) {
+
+        checkHoldingNextTick(event.getPlayer());
+    }
+
+    @EventHandler
+    public void onPlayerSwapHands(
+            PlayerSwapHandItemsEvent event
+    ) {
+
+        checkHoldingNextTick(event.getPlayer());
+    }
+
+    @EventHandler
+    public void onPlayerDropItem(PlayerDropItemEvent event) {
+
+        checkHoldingNextTick(event.getPlayer());
+    }
+
+    private void checkHoldingNextTick(Player player) {
+
+        Bukkit.getScheduler().runTask(
+                this,
+                () -> {
+
+                    UUID playerId = player.getUniqueId();
+
+                    if (!activePlayers.containsKey(playerId)) {
+                        return;
+                    }
+
+                    if (!player.isOnline() || !isHoldingClock(player)) {
+
+                        deactivatePlayer(playerId, true);
+                    }
+                }
+        );
+    }
+
+    // ==================================================
+    // COMANDO
+    //
+    // /made_in_heaven_clock <player> <quantidade>
+    // ==================================================
+
+    @Override
+    public boolean onCommand(
+            CommandSender sender,
+            Command command,
+            String label,
+            String[] args
+    ) {
+
+        if (!sender.hasPermission("madeinheaven.admin")) {
+
+            sender.sendMessage(
+                    ChatColor.RED + "Você não tem permissão."
+            );
+
+            return true;
+        }
+
+        if (args.length != 2) {
+
+            sender.sendMessage(
+                    message("usage")
+            );
+
+            return true;
+        }
+
+        Player target = Bukkit.getPlayerExact(args[0]);
+
+        if (target == null) {
+
+            sender.sendMessage(
+                    message("player-not-found")
+            );
+
+            return true;
+        }
+
+        int amount;
+
+        try {
+
+            amount = Integer.parseInt(args[1]);
+
+        } catch (NumberFormatException exception) {
+
+            sender.sendMessage(
+                    message("invalid-amount")
+            );
+
+            return true;
+        }
+
+        if (amount <= 0 || amount > 2304) {
+
+            sender.sendMessage(
+                    message("invalid-amount")
+            );
+
+            return true;
+        }
+
+        /*
+         * Entrega os relógios em pilhas.
+         */
+
+        int remaining = amount;
+
+        while (remaining > 0) {
+
+            ItemStack item = createClock();
+
+            int stackAmount = Math.min(
+                    remaining,
+                    item.getMaxStackSize()
+            );
+
+            item.setAmount(stackAmount);
+
+            Map<Integer, ItemStack> leftovers =
+                    target.getInventory().addItem(item);
+
+            /*
+             * Itens que não couberem no inventário
+             * serão deixados no chão perto do jogador.
+             */
+
+            for (ItemStack leftover : leftovers.values()) {
+
+                target.getWorld().dropItemNaturally(
+                        target.getLocation(),
+                        leftover
+                );
+            }
+
+            remaining -= stackAmount;
+        }
+
+        sender.sendMessage(
+                message("item-delivered")
+                        .replace("%amount%", String.valueOf(amount))
+                        .replace("%player%", target.getName())
+        );
+
+        target.sendMessage(
+                message("item-received")
+        );
+
+        return true;
+    }
+
+    // ==================================================
+    // TAB COMPLETER
+    // ==================================================
+
+    @Override
+    public List<String> onTabComplete(
+            CommandSender sender,
+            Command command,
+            String alias,
+            String[] args
+    ) {
+
+        if (args.length == 1) {
+
+            List<String> players = new ArrayList<>();
+
+            for (Player player : Bukkit.getOnlinePlayers()) {
+
+                players.add(player.getName());
+            }
+
+            return players;
+        }
+
+        if (args.length == 2) {
+
+            return List.of("1", "2", "4", "8", "16", "32", "64");
+        }
+
+        return List.of();
+    }
+
+    // ==================================================
+    // DESLIGAMENTO
+    // ==================================================
+
+    @Override
+    public void onDisable() {
+
+        /*
+         * Cancela todas as tarefas existentes.
+         */
+
+        for (WorldSession session :
+                new ArrayList<>(worldSessions.values())) {
+
+            stopWorldSession(session);
+        }
+
+        worldSessions.clear();
+        activePlayers.clear();
+
+        getLogger().info(
+                "Made in Heaven Clock desativado."
+        );
+    }
+}
